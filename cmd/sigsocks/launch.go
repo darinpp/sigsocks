@@ -74,6 +74,18 @@ func runLaunch(home string, args []string) int {
 		if !errors.As(err, &se) {
 			se = &startError{exitError, err.Error()}
 		}
+		if se.status == exitAlreadyRunning {
+			msg, err := openInRunning(o, handoffWait)
+			if err == nil {
+				logger.Print(msg)
+				if !toStderr && ready == nil {
+					fmt.Println("sigsocks:", msg)
+				}
+				ready.report(0, msg)
+				return 0
+			}
+			se.msg += "; " + err.Error()
+		}
 		logger.Print(se.msg)
 		if !toStderr && ready == nil {
 			fmt.Fprintln(os.Stderr, "sigsocks:", se.msg)
@@ -87,18 +99,34 @@ func runLaunch(home string, args []string) int {
 	return s.wait()
 }
 
+// launchFlags are the launch flags, which app takes too.
+type launchFlags struct {
+	profile    *string
+	socket     *string
+	log        *string
+	linger     *time.Duration
+	foreground bool
+	proxy      *proxyFlags
+}
+
+func addLaunchFlags(fs *flag.FlagSet, home string) *launchFlags {
+	lf := &launchFlags{
+		profile: fs.String("profile", "", "profile `folder` (default ~/Library/Application Support/sigsocks/BROWSER-profile)"),
+		socket:  fs.String("socket", "", "Unix socket `path` (default ~/.local/state/sigsocks/PROFILE.sock, named after the profile folder)"),
+		log:     fs.String("log", defaultLog(home), logUsage),
+		linger:  fs.Duration("linger", launch.DefaultLinger, "keep the proxy this long after the last browser process exits, so a browser that restarts itself can reconnect"),
+	}
+	fs.BoolVar(&lf.foreground, "f", false, "stay in the foreground, logging to the terminal; Ctrl-C quits the browser and stops")
+	fs.BoolVar(&lf.foreground, "foreground", false, "same as -f")
+	lf.proxy = addProxyFlags(fs)
+	return lf
+}
+
 // parseLaunch reads and checks the flags before sigsocks goes to the
 // background.
 func parseLaunch(home string, args []string) (o *launchOpts, status int, ok bool) {
 	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
-	profileDir := fs.String("profile", "", "profile `folder` (default ~/Library/Application Support/sigsocks/BROWSER-profile)")
-	socket := fs.String("socket", "", "Unix socket `path` (default ~/.local/state/sigsocks/PROFILE.sock, named after the profile folder)")
-	logPath := fs.String("log", defaultLog(home), logUsage)
-	linger := fs.Duration("linger", launch.DefaultLinger, "keep the proxy this long after the last browser process exits, so a browser that restarts itself can reconnect")
-	var foreground bool
-	fs.BoolVar(&foreground, "f", false, "stay in the foreground, logging to the terminal; Ctrl-C quits the browser and stops")
-	fs.BoolVar(&foreground, "foreground", false, "same as -f")
-	pf := addProxyFlags(fs)
+	lf := addLaunchFlags(fs, home)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage: sigsocks launch [flags] BROWSER [browser args...]
 
@@ -117,31 +145,36 @@ Arguments after BROWSER go to the browser, e.g. a URL.
 		fs.Usage()
 		return nil, exitUsage, false
 	}
+	return lf.opts(home, fs.Args())
+}
+
+// opts checks the parsed flags and args, which are BROWSER and its arguments.
+func (lf *launchFlags) opts(home string, args []string) (o *launchOpts, status int, ok bool) {
 	fail := func(status int, format string, a ...any) (*launchOpts, int, bool) {
 		fmt.Fprintf(os.Stderr, "sigsocks: "+format+"\n", a...)
 		return nil, status, false
 	}
 
-	b, err := browser.Resolve(expandHome(home, fs.Arg(0)))
+	b, err := browser.Resolve(expandHome(home, args[0]))
 	if err != nil {
 		return fail(exitUsage, "%v", err)
 	}
 	if _, err := os.Stat(b.ExecutablePath()); err != nil {
 		return fail(exitError, "%s not found at %s; install it or give its app path", b.Name, b.App)
 	}
-	eg, err := pf.egress()
+	eg, err := lf.proxy.egress()
 	if err != nil {
 		return fail(exitUsage, "%v", err)
 	}
 	o = &launchOpts{
 		browser:     b,
-		browserArgs: fs.Args()[1:],
-		profile:     expandHome(home, *profileDir),
-		socket:      expandHome(home, *socket),
-		logPath:     expandHome(home, *logPath),
-		linger:      *linger,
-		foreground:  foreground,
-		verbose:     pf.verbose,
+		browserArgs: args[1:],
+		profile:     expandHome(home, *lf.profile),
+		socket:      expandHome(home, *lf.socket),
+		logPath:     expandHome(home, *lf.log),
+		linger:      *lf.linger,
+		foreground:  lf.foreground,
+		verbose:     lf.proxy.verbose,
 		egress:      eg,
 	}
 	if o.profile == "" {
@@ -223,6 +256,38 @@ func startSession(o *launchOpts, logger *log.Logger) (*session, error) {
 		close(s.childExited)
 	}()
 	return s, nil
+}
+
+// handoffWait is how long a second launch waits for the browser it starts to
+// pass its arguments to the running browser and exit.
+const handoffWait = 10 * time.Second
+
+// openInRunning starts the browser with o's profile and arguments, which the
+// browser already running with that profile opens in a new window.
+func openInRunning(o *launchOpts, wait time.Duration) (string, error) {
+	prepared, err := profile.Prepared(o.profile, o.socket)
+	if err != nil {
+		return "", fmt.Errorf("not opening a window: %w", err)
+	}
+	if !prepared {
+		return "", fmt.Errorf("not opening a window: the profile's user.js doesn't end with the block for %s", o.socket)
+	}
+	cmd := exec.Command(o.browser.ExecutablePath(), append([]string{"-profile", o.profile}, o.browserArgs...)...)
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("opening a window: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			return "", fmt.Errorf("opening a window: %s exited with %s", o.browser.Name, exitDescription(err))
+		}
+		return fmt.Sprintf("%s is already running with profile %q; opened a new window", o.browser.Name, o.profile), nil
+	case <-time.After(wait):
+		return fmt.Sprintf("%s is already running with profile %q; started it again (pid %d), which hasn't exited after %v",
+			o.browser.Name, o.profile, cmd.Process.Pid, wait), nil
+	}
 }
 
 // wait runs until the session is over, then stops the proxy.

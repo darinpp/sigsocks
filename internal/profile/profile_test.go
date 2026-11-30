@@ -63,6 +63,30 @@ func TestPrepareKeepsUserPrefsAndReplacesBlock(t *testing.T) {
 	require.Equal(t, got, read(t, path))
 }
 
+func TestPrepared(t *testing.T) {
+	dir := t.TempDir()
+	ok, err := Prepared(dir, sock)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	require.NoError(t, Prepare(dir, sock))
+	ok, err = Prepared(dir, sock)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// A block for another socket doesn't count.
+	ok, err = Prepared(dir, "/other.sock")
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// Neither does a block followed by prefs added by hand.
+	path := filepath.Join(dir, "user.js")
+	require.NoError(t, os.WriteFile(path, []byte(read(t, path)+`user_pref("network.proxy.type", 0);`+"\n"), 0o600))
+	ok, err = Prepared(dir, sock)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
 func TestSocketName(t *testing.T) {
 	for in, want := range map[string]string{
 		"/Users/a/Library/Application Support/sigsocks/librewolf-profile": "librewolf.sock",

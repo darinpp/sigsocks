@@ -11,4 +11,5 @@ Each of these breaks silently if removed.
 - The socket's folder is made `0700` before the socket exists, so no one else can reach the socket before its `chmod 0600`. An existing folder's mode is never changed; one that isn't private is refused.
 - `launch` writes `user.js` only after it has claimed the socket, so a refused second launch never touches the running profile.
 - The background copy runs in its own session (`Setsid`), so closing the terminal doesn't stop it. It unsets `SIGSOCKS_READY_FD` and marks that descriptor close-on-exec, so the browser inherits neither.
+- A second `launch` of a running profile starts the browser again without `-no-remote`, and the running browser, though started with `-no-remote`, takes that as a new-window request. `openInRunning` does this only when the profile's `user.js` ends with the block for this socket, so a browser that starts instead still uses the proxy.
 - `browser.Resolve` always takes the code requirement from the preset, never from the app on disk, so a look-alike bundle still fails the signature check.

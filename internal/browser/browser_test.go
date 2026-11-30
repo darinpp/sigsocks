@@ -30,6 +30,7 @@ func fakeApp(t *testing.T, identifier, executable string) string {
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>` + identifier + `</string>
 <key>CFBundleExecutable</key><string>` + executable + `</string>
+<key>CFBundleIconFile</key><string>browser</string>
 </dict></plist>`
 	require.NoError(t, os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(plist), 0o644))
 	return app
@@ -44,6 +45,15 @@ func TestResolveAppPath(t *testing.T) {
 	require.Equal(t, "librewolf", b.Name)
 	require.Equal(t, want.Requirement, b.Requirement)
 	require.Equal(t, filepath.Join(app, "Contents/MacOS/librewolf"), b.ExecutablePath())
+}
+
+func TestIconPath(t *testing.T) {
+	app := fakeApp(t, "org.mozilla.firefox", "firefox")
+	b, err := Resolve(app)
+	require.NoError(t, err)
+	icon, err := b.IconPath()
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(app, "Contents/Resources/browser.icns"), icon)
 }
 
 func TestResolveUnknownApp(t *testing.T) {

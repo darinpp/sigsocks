@@ -19,6 +19,12 @@ The browser opens with its own profile, and sigsocks goes to the background. Qui
 browser (⌘Q) and sigsocks stops. Add `-f` to keep it in the terminal and `-v` to log every
 connection.
 
+To start it like any other app, next to the browser you use normally:
+
+```sh
+./bin/sigsocks app librewolf           # makes ~/Applications/LibreWolf via sigsocks.app
+```
+
 ## How it works
 
 ```
@@ -72,6 +78,22 @@ In the background (the default), the terminal waits until the browser has starte
 prints one line, or the reason it couldn't start, with the matching exit status. sigsocks
 then runs in its own session, so closing the terminal doesn't stop it.
 
+### `sigsocks app [flags] BROWSER [browser args...]`
+
+Makes an app, `~/Applications/BROWSER via sigsocks.app` by default, that runs
+`sigsocks launch` with the same launch flags, BROWSER and browser args. It takes every
+`launch` flag except `-f`, plus `-dir` (default `~/Applications`) and `-name` (default the
+browser app's name plus " via sigsocks", e.g. `LibreWolf via sigsocks`).
+
+- Opening the app while its browser runs opens a new window in that browser.
+- If `launch` fails, the app shows the error in an alert.
+- The app holds the path of the sigsocks binary that made it: after moving or deleting
+  that binary, run `sigsocks app` again, which replaces the app.
+- The app is a small script with the browser's icon, which you can change in Finder's Get
+  Info. It isn't signed; only the browser's signature matters. It doesn't appear in the
+  Dock while it runs; the browser it starts shows the browser's usual icon there. To tell
+  its windows from the normal browser's, pick a different theme in its profile.
+
 ### `sigsocks serve -browser BROWSER [flags]`
 
 Runs only the proxy, in the foreground until Ctrl-C, for testing and for browsers you
@@ -79,8 +101,9 @@ start yourself. Takes `-browser` (repeatable), `-requirement` (repeatable, a cod
 requirement string), `-socket` (default `~/.local/state/sigsocks/socks.sock`), `-interface`,
 `-dns`, `-v` and `-log`.
 
-Exit status for both: 0 after a clean stop, 1 on errors, 2 for bad usage, 3 when that
-profile or socket is already in use.
+Exit status: 0 after a clean stop, 1 on errors, 2 for bad usage, 3 when the socket is
+already in use (`serve`), or the profile is and sigsocks couldn't open a window in its
+browser (`launch`).
 
 ## Logging
 
@@ -111,9 +134,12 @@ reject reason="firefox: code failed to satisfy specified code requirement(s) (-6
   proxy stays up until it exits. A restart that takes longer, such as a slow update, leaves
   the browser without its proxy: pages fail with a proxy error (it never goes direct) until
   you quit it and launch again.
-- **Launch the same profile again while it runs:** sigsocks says it's already running and
-  exits with status 3, without touching the profile. Different browsers or profiles each
-  get their own proxy and can run side by side.
+- **Launch the same profile again while it runs** (or open its app again): sigsocks starts
+  the browser with that profile and the browser args, without touching the profile, and
+  the running browser opens them in a new window. It does this only if the profile's
+  `user.js` still ends with the block for this socket, so that a browser that starts
+  instead, during the linger, also uses the proxy. Otherwise it exits with status 3.
+  Different browsers or profiles each get their own proxy and can run side by side.
 - **Stop sigsocks** (`kill`, or Ctrl-C with `-f`): it asks the browser to quit, kills it
   after 10 s if it hasn't, then stops. If sigsocks is killed outright, the browser keeps
   running but can't load pages until relaunched.
@@ -211,7 +237,7 @@ Get IT or security sign-off before using it on a managed machine.
 
 | Path | What |
 | --- | --- |
-| `cmd/sigsocks` | `launch` and `serve` commands, flags, logging, signals, going to the background |
+| `cmd/sigsocks` | `launch`, `app` and `serve` commands, flags, logging, signals, going to the background |
 | `internal/server` | Socket setup (0700 folder, 0600 socket, stale-socket cleanup, single-instance lock), peer check per connection, graceful shutdown (5 s) |
 | `internal/peer` | `LOCAL_PEERTOKEN` + Security.framework via cgo, behind a mockable `Checker`; per-process pass cache |
 | `internal/socks5` | SOCKS5 handshake, CONNECT, reply codes, relaying with half-close |
@@ -220,6 +246,7 @@ Get IT or security sign-off before using it on a managed machine.
 | `internal/profile` | The managed `user.js` block and per-profile socket names |
 | `internal/procwatch` | kqueue process-exit watcher, for any process of the same user |
 | `internal/launch` | Decides when a launched session is over (browser gone, plus linger) |
+| `internal/appbundle` | Writes the app `sigsocks app` makes: `Info.plist`, icon, and the script that runs `launch` |
 
 ## Development
 

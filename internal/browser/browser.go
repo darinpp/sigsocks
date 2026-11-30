@@ -22,6 +22,18 @@ type Browser struct {
 // ExecutablePath is the absolute path of the browser binary.
 func (b Browser) ExecutablePath() string { return filepath.Join(b.App, b.Executable) }
 
+// IconPath is the path of the app's .icns icon.
+func (b Browser) IconPath() (string, error) {
+	name, err := plistString(filepath.Join(b.App, "Contents", "Info.plist"), "CFBundleIconFile")
+	if err != nil {
+		return "", err
+	}
+	if filepath.Ext(name) == "" {
+		name += ".icns"
+	}
+	return filepath.Join(b.App, "Contents", "Resources", name), nil
+}
+
 // developerID is the part of a designated requirement that every Developer ID
 // signed app shares.
 const developerID = `anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */`

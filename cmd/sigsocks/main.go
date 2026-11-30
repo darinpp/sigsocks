@@ -27,11 +27,13 @@ func usage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   sigsocks launch [flags] BROWSER [browser args...]
       Start the browser with its own profile and proxy. Stops when the browser quits.
+  sigsocks app [flags] BROWSER [browser args...]
+      Make an app in ~/Applications that runs launch with these flags.
   sigsocks serve -browser BROWSER [flags]
       Run only the proxy, until Ctrl-C.
 
 BROWSER is a preset (%s) or an app path, e.g. ~/Applications/LibreWolf.app.
-Run "sigsocks launch -h" or "sigsocks serve -h" for flags.
+Run "sigsocks launch -h", "sigsocks app -h" or "sigsocks serve -h" for flags.
 `, strings.Join(browser.Names(), ", "))
 }
 
@@ -48,6 +50,8 @@ func run(args []string) int {
 	switch args[0] {
 	case "launch":
 		return runLaunch(home, args[1:])
+	case "app":
+		return runApp(home, args[1:])
 	case "serve":
 		return runServe(home, args[1:])
 	case "-h", "-help", "--help", "help":

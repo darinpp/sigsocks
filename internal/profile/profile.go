@@ -111,6 +111,18 @@ func Prepare(dir, socket string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// Prepared reports whether dir's user.js ends with the managed block for socket.
+func Prepared(dir, socket string) (bool, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "user.js"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return strings.HasSuffix(string(b), Block(socket)), nil
+}
+
 // removeBlock drops every managed block from s.
 func removeBlock(s string) string {
 	var out []string
