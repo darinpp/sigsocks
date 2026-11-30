@@ -1,0 +1,284 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/darinpp/sigsocks/internal/browser"
+	"github.com/darinpp/sigsocks/internal/egress"
+	"github.com/darinpp/sigsocks/internal/launch"
+	"github.com/darinpp/sigsocks/internal/peer"
+	"github.com/darinpp/sigsocks/internal/procwatch"
+	"github.com/darinpp/sigsocks/internal/profile"
+	"github.com/darinpp/sigsocks/internal/server"
+)
+
+// browserQuitTimeout is how long a stopping sigsocks waits for the browser to
+// quit before killing it.
+const browserQuitTimeout = 10 * time.Second
+
+type launchOpts struct {
+	browser     browser.Browser
+	browserArgs []string
+	profile     string
+	socket      string
+	logPath     string
+	linger      time.Duration
+	foreground  bool
+	verbose     bool
+	egress      *egress.Egress
+}
+
+// startError is a startup failure and the exit status that goes with it.
+type startError struct {
+	status int
+	msg    string
+}
+
+func (e *startError) Error() string { return e.msg }
+
+// runLaunch starts a browser with its own profile and proxy, and stops the
+// proxy when the browser is gone.
+func runLaunch(home string, args []string) int {
+	o, status, ok := parseLaunch(home, args)
+	if !ok {
+		return status
+	}
+	ready := takeReadyPipe()
+	if ready == nil && !o.foreground {
+		return detach(append([]string{"launch"}, args...), o.browser.Name, o.logPath)
+	}
+
+	logger, toStderr, closeLog, err := openLog(o.logPath, "["+o.browser.Name+"] ")
+	if err != nil {
+		msg := "opening log: " + err.Error()
+		fmt.Fprintln(os.Stderr, "sigsocks:", msg)
+		ready.report(exitError, msg)
+		return exitError
+	}
+	defer closeLog()
+
+	s, err := startSession(o, logger)
+	if err != nil {
+		var se *startError
+		if !errors.As(err, &se) {
+			se = &startError{exitError, err.Error()}
+		}
+		logger.Print(se.msg)
+		if !toStderr && ready == nil {
+			fmt.Fprintln(os.Stderr, "sigsocks:", se.msg)
+		}
+		ready.report(se.status, se.msg)
+		return se.status
+	}
+	defer s.close()
+	ready.report(0, fmt.Sprintf("%s is running (browser pid %d, sigsocks pid %d); quit %s to stop it. Log: %s",
+		o.browser.Name, s.cmd.Process.Pid, os.Getpid(), o.browser.Name, tildePath(home, o.logPath)))
+	return s.wait()
+}
+
+// parseLaunch reads and checks the flags before sigsocks goes to the
+// background.
+func parseLaunch(home string, args []string) (o *launchOpts, status int, ok bool) {
+	fs := flag.NewFlagSet("launch", flag.ContinueOnError)
+	profileDir := fs.String("profile", "", "profile `folder` (default ~/Library/Application Support/sigsocks/BROWSER-profile)")
+	socket := fs.String("socket", "", "Unix socket `path` (default ~/.local/state/sigsocks/PROFILE.sock, named after the profile folder)")
+	logPath := fs.String("log", defaultLog(home), logUsage)
+	linger := fs.Duration("linger", launch.DefaultLinger, "keep the proxy this long after the last browser process exits, so a browser that restarts itself can reconnect")
+	var foreground bool
+	fs.BoolVar(&foreground, "f", false, "stay in the foreground, logging to the terminal; Ctrl-C quits the browser and stops")
+	fs.BoolVar(&foreground, "foreground", false, "same as -f")
+	pf := addProxyFlags(fs)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `Usage: sigsocks launch [flags] BROWSER [browser args...]
+
+Starts BROWSER with its own profile, pointed at its own proxy, and stops the
+proxy when the browser quits. Runs in the background unless -f is given.
+BROWSER is a preset (%s) or an app path.
+Arguments after BROWSER go to the browser, e.g. a URL.
+
+`, strings.Join(browser.Names(), ", "))
+		fs.PrintDefaults()
+	}
+	if ok, status := parse(fs, args); !ok {
+		return nil, status, false
+	}
+	if fs.NArg() < 1 {
+		fs.Usage()
+		return nil, exitUsage, false
+	}
+	fail := func(status int, format string, a ...any) (*launchOpts, int, bool) {
+		fmt.Fprintf(os.Stderr, "sigsocks: "+format+"\n", a...)
+		return nil, status, false
+	}
+
+	b, err := browser.Resolve(expandHome(home, fs.Arg(0)))
+	if err != nil {
+		return fail(exitUsage, "%v", err)
+	}
+	if _, err := os.Stat(b.ExecutablePath()); err != nil {
+		return fail(exitError, "%s not found at %s; install it or give its app path", b.Name, b.App)
+	}
+	eg, err := pf.egress()
+	if err != nil {
+		return fail(exitUsage, "%v", err)
+	}
+	o = &launchOpts{
+		browser:     b,
+		browserArgs: fs.Args()[1:],
+		profile:     expandHome(home, *profileDir),
+		socket:      expandHome(home, *socket),
+		logPath:     expandHome(home, *logPath),
+		linger:      *linger,
+		foreground:  foreground,
+		verbose:     pf.verbose,
+		egress:      eg,
+	}
+	if o.profile == "" {
+		o.profile = filepath.Join(home, "Library/Application Support/sigsocks", b.Name+"-profile")
+	}
+	if o.socket == "" {
+		o.socket = filepath.Join(home, ".local/state/sigsocks", profile.SocketName(o.profile))
+	}
+	if err := server.ValidateSocketPath(o.socket); err != nil {
+		return fail(exitUsage, "%v", err)
+	}
+	return o, 0, true
+}
+
+type session struct {
+	o           *launchOpts
+	logger      *log.Logger
+	checker     *peer.SecChecker
+	watcher     *procwatch.Watcher
+	stopServer  context.CancelFunc
+	serverDone  chan error
+	cmd         *exec.Cmd
+	childExited chan struct{}
+}
+
+// startSession claims the socket, prepares the profile, and starts the proxy
+// and the browser.
+func startSession(o *launchOpts, logger *log.Logger) (*session, error) {
+	s := &session{o: o, logger: logger}
+	var err error
+	if s.checker, err = peer.NewSecChecker([]peer.Rule{{Name: o.browser.Name, Requirement: o.browser.Requirement}}); err != nil {
+		return nil, err
+	}
+	if s.watcher, err = procwatch.New(); err != nil {
+		s.checker.Close()
+		return nil, err
+	}
+	srv, err := server.Listen(server.Config{
+		SocketPath: o.socket,
+		Gate:       peer.NewGate(s.checker),
+		Log:        logger,
+		Verbose:    o.verbose,
+		Handler: socksHandler(o.egress, logger, o.verbose, func(p peer.Result) {
+			if err := s.watcher.Add(p.PID); err != nil {
+				logger.Printf("watching pid %d: %v", p.PID, err)
+			}
+		}),
+	})
+	if err != nil {
+		s.close()
+		if errors.Is(err, server.ErrAlreadyRunning) {
+			return nil, &startError{exitAlreadyRunning, fmt.Sprintf("%s is already running with profile %q (socket %s)", o.browser.Name, o.profile, o.socket)}
+		}
+		return nil, fmt.Errorf("not starting: %w", err)
+	}
+	if err := profile.Prepare(o.profile, o.socket); err != nil {
+		srv.Close()
+		s.close()
+		return nil, fmt.Errorf("preparing profile %q: %w", o.profile, err)
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	s.stopServer, s.serverDone = stop, make(chan error, 1)
+	go func() { s.serverDone <- srv.Run(ctx) }()
+
+	s.cmd = exec.Command(o.browser.ExecutablePath(), append([]string{"-profile", o.profile, "-no-remote"}, o.browserArgs...)...)
+	if err := s.cmd.Start(); err != nil {
+		stop()
+		<-s.serverDone
+		s.close()
+		return nil, fmt.Errorf("starting %s: %w", o.browser.ExecutablePath(), err)
+	}
+	logger.Printf("started %s pid=%d profile=%q socket=%s interface=%s dns=%s", o.browser.ExecutablePath(),
+		s.cmd.Process.Pid, o.profile, o.socket, o.egress.Interface(), o.egress.DNS())
+	s.childExited = make(chan struct{})
+	go func() {
+		err := s.cmd.Wait()
+		logger.Printf("browser pid=%d exited (%v)", s.cmd.Process.Pid, exitDescription(err))
+		close(s.childExited)
+	}()
+	return s, nil
+}
+
+// wait runs until the session is over, then stops the proxy.
+func (s *session) wait() int {
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	launch.Wait(sigCtx, s.childExited, s.watcher, s.o.linger, s.logger.Printf)
+
+	if sigCtx.Err() != nil {
+		s.logger.Printf("stop requested; asking the browser to quit")
+		s.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-s.childExited:
+		case <-time.After(browserQuitTimeout):
+			s.logger.Printf("browser still running after %v; killing it", browserQuitTimeout)
+			s.cmd.Process.Kill()
+			<-s.childExited
+		}
+	}
+
+	s.stopServer()
+	if err := <-s.serverDone; err != nil {
+		s.logger.Printf("stopped: %v", err)
+		return exitError
+	}
+	s.logger.Printf("stopped")
+	return 0
+}
+
+func (s *session) close() {
+	if s.watcher != nil {
+		s.watcher.Close()
+	}
+	if s.checker != nil {
+		s.checker.Close()
+	}
+}
+
+func exitDescription(err error) string {
+	if err == nil {
+		return "status 0"
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return "signal " + ws.Signal().String()
+		}
+		return fmt.Sprintf("status %d", ee.ExitCode())
+	}
+	return err.Error()
+}
+
+// tildePath shortens a path under home to ~/..., for messages.
+func tildePath(home, p string) string {
+	if rest, ok := strings.CutPrefix(p, home+"/"); ok {
+		return "~/" + rest
+	}
+	return p
+}

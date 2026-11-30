@@ -1,0 +1,12 @@
+# Build output
+/bin/
+/dist/
+*.app/
+
+# Go
+*.test
+*.out
+coverage.*
+
+# macOS
+.DS_Store
