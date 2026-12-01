@@ -35,6 +35,7 @@ type launchOpts struct {
 	logPath     string
 	linger      time.Duration
 	foreground  bool
+	menu        bool
 	verbose     bool
 	egress      *egress.Egress
 }
@@ -96,6 +97,22 @@ func runLaunch(home string, args []string) int {
 	defer s.close()
 	ready.report(0, fmt.Sprintf("%s is running (browser pid %d, sigsocks pid %d); quit %s to stop it. Log: %s",
 		o.browser.Name, s.cmd.Process.Pid, os.Getpid(), o.browser.Name, tildePath(home, o.logPath)))
+	if o.menu {
+		if m, err := newMenu(o, logger); err != nil {
+			logger.Printf("no menu bar item: %v", err)
+		} else {
+			// The menu has to run on this goroutine, so the session waits on
+			// another and ends the process, which removes the menu.
+			go func() {
+				status := s.wait()
+				s.close()
+				closeLog()
+				os.Exit(status)
+			}()
+			m.Run()
+			select {} // AppKit stopped its loop; the session still ends the process
+		}
+	}
 	return s.wait()
 }
 
@@ -106,6 +123,7 @@ type launchFlags struct {
 	log        *string
 	linger     *time.Duration
 	foreground bool
+	menu       *bool
 	proxy      *proxyFlags
 }
 
@@ -114,6 +132,7 @@ func addLaunchFlags(fs *flag.FlagSet, home string) *launchFlags {
 		profile: fs.String("profile", "", "profile `folder` (default ~/Library/Application Support/sigsocks/BROWSER-profile)"),
 		socket:  fs.String("socket", "", "Unix socket `path` (default ~/.local/state/sigsocks/PROFILE.sock, named after the profile folder)"),
 		log:     fs.String("log", defaultLog(home), logUsage),
+		menu:    fs.Bool("menu", true, "show a menu bar item while the browser runs, to open a new window or quit it"),
 		linger:  fs.Duration("linger", launch.DefaultLinger, "keep the proxy this long after the last browser process exits, so a browser that restarts itself can reconnect"),
 	}
 	fs.BoolVar(&lf.foreground, "f", false, "stay in the foreground, logging to the terminal; Ctrl-C quits the browser and stops")
@@ -174,6 +193,7 @@ func (lf *launchFlags) opts(home string, args []string) (o *launchOpts, status i
 		logPath:     expandHome(home, *lf.log),
 		linger:      *lf.linger,
 		foreground:  lf.foreground,
+		menu:        *lf.menu,
 		verbose:     lf.proxy.verbose,
 		egress:      eg,
 	}

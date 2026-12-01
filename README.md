@@ -72,6 +72,7 @@ browser, e.g. a URL.
 | `-profile` | `~/Library/Application Support/sigsocks/BROWSER-profile` |
 | `-socket` | `~/.local/state/sigsocks/NAME.sock`, named after the profile folder (`librewolf-profile` → `librewolf.sock`) |
 | `-log` | `~/Library/Logs/sigsocks.log`. `-` logs to stderr only |
+| `-menu` | on: while the browser runs, a menu bar item offers New Window, Show Log and Quit. `-menu=false` turns it off |
 | `-linger` | `5s`: how long the proxy waits after the last browser process exits |
 
 In the background (the default), the terminal waits until the browser has started and
@@ -239,7 +240,9 @@ Get IT or security sign-off before using it on a managed machine.
 | --- | --- |
 | `cmd/sigsocks` | `launch`, `app` and `serve` commands, flags, logging, signals, going to the background |
 | `internal/server` | Socket setup (0700 folder, 0600 socket, stale-socket cleanup, single-instance lock), peer check per connection, graceful shutdown (5 s) |
-| `internal/peer` | `LOCAL_PEERTOKEN` + Security.framework via cgo, behind a mockable `Checker`; per-process pass cache |
+| `internal/peer` | `LOCAL_PEERTOKEN` + Security.framework via purego, behind a mockable `Checker`; per-process pass cache |
+| `internal/cf` | CoreFoundation helpers and framework loading, via purego (no cgo) |
+| `internal/menubar` | The menu bar item (AppKit through purego); must run on the main thread |
 | `internal/socks5` | SOCKS5 handshake, CONNECT, reply codes, relaying with half-close |
 | `internal/egress` | Interface-bound dialer and DNS resolver |
 | `internal/browser` | Browser presets (identifier, app path, executable, code requirement) |
@@ -250,7 +253,8 @@ Get IT or security sign-off before using it on a managed machine.
 
 ## Development
 
-Requires macOS, Go 1.25+ and the Xcode command line tools (cgo links Security.framework).
+Requires macOS and Go 1.25+. There is no cgo: the system frameworks are called through
+[purego](https://github.com/ebitengine/purego), so no Xcode tools are needed to build.
 
 ```sh
 go test ./...                                   # unit tests + checks against real processes
