@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -95,12 +96,20 @@ func runLaunch(home string, args []string) int {
 		return se.status
 	}
 	defer s.close()
-	ready.report(0, fmt.Sprintf("%s is running (browser pid %d, sigsocks pid %d); quit %s to stop it. Log: %s",
-		o.browser.Name, s.cmd.Process.Pid, os.Getpid(), o.browser.Name, tildePath(home, o.logPath)))
+	cmd, _ := s.child()
+	stopHow := "quit " + o.browser.Name
 	if o.menu {
-		if m, err := newMenu(o, logger); err != nil {
+		stopHow = "choose Quit in its menu bar item"
+	}
+	ready.report(0, fmt.Sprintf("%s is running (browser pid %d, sigsocks pid %d); %s to stop it. Log: %s",
+		o.browser.Name, cmd.Process.Pid, os.Getpid(), stopHow, tildePath(home, o.logPath)))
+	if o.menu {
+		if m, err := newMenu(s); err != nil {
 			logger.Printf("no menu bar item: %v", err)
 		} else {
+			// With a menu, sigsocks stays after the browser quits, so the
+			// menu can start it again; Quit in the menu stops it.
+			s.resident = true
 			// The menu has to run on this goroutine, so the session waits on
 			// another and ends the process, which removes the menu.
 			go func() {
@@ -132,7 +141,7 @@ func addLaunchFlags(fs *flag.FlagSet, home string) *launchFlags {
 		profile: fs.String("profile", "", "profile `folder` (default ~/Library/Application Support/sigsocks/BROWSER-profile)"),
 		socket:  fs.String("socket", "", "Unix socket `path` (default ~/.local/state/sigsocks/PROFILE.sock, named after the profile folder)"),
 		log:     fs.String("log", defaultLog(home), logUsage),
-		menu:    fs.Bool("menu", true, "show a menu bar item while the browser runs, to open a new window or quit it"),
+		menu:    fs.Bool("menu", true, "show a menu bar item, which keeps sigsocks running after the browser quits: it can open a new window, starting the browser if need be, or quit"),
 		linger:  fs.Duration("linger", launch.DefaultLinger, "keep the proxy this long after the last browser process exits, so a browser that restarts itself can reconnect"),
 	}
 	fs.BoolVar(&lf.foreground, "f", false, "stay in the foreground, logging to the terminal; Ctrl-C quits the browser and stops")
@@ -210,12 +219,18 @@ func (lf *launchFlags) opts(home string, args []string) (o *launchOpts, status i
 }
 
 type session struct {
-	o           *launchOpts
-	logger      *log.Logger
-	checker     *peer.SecChecker
-	watcher     *procwatch.Watcher
-	stopServer  context.CancelFunc
-	serverDone  chan error
+	o          *launchOpts
+	logger     *log.Logger
+	checker    *peer.SecChecker
+	watcher    *procwatch.Watcher
+	stopServer context.CancelFunc
+	serverDone chan error
+
+	// resident keeps sigsocks running after the browser quits, until it is
+	// told to stop; set before wait is called.
+	resident bool
+
+	mu          sync.Mutex // guards cmd and childExited, which startBrowser replaces
 	cmd         *exec.Cmd
 	childExited chan struct{}
 }
@@ -260,30 +275,72 @@ func startSession(o *launchOpts, logger *log.Logger) (*session, error) {
 	s.stopServer, s.serverDone = stop, make(chan error, 1)
 	go func() { s.serverDone <- srv.Run(ctx) }()
 
-	s.cmd = exec.Command(o.browser.ExecutablePath(), append([]string{"-profile", o.profile, "-no-remote"}, o.browserArgs...)...)
-	if err := s.cmd.Start(); err != nil {
+	if err := s.startBrowser(o.browserArgs); err != nil {
 		stop()
 		<-s.serverDone
 		s.close()
-		return nil, fmt.Errorf("starting %s: %w", o.browser.ExecutablePath(), err)
+		return nil, err
 	}
-	logger.Printf("started %s pid=%d profile=%q socket=%s interface=%s dns=%s", o.browser.ExecutablePath(),
-		s.cmd.Process.Pid, o.profile, o.socket, o.egress.Interface(), o.egress.DNS())
-	s.childExited = make(chan struct{})
-	go func() {
-		err := s.cmd.Wait()
-		logger.Printf("browser pid=%d exited (%v)", s.cmd.Process.Pid, exitDescription(err))
-		close(s.childExited)
-	}()
 	return s, nil
 }
+
+// startBrowser starts the browser as a child of this process, with -no-remote
+// so it can't hand its work to some other running browser.
+func (s *session) startBrowser(args []string) error {
+	o := s.o
+	cmd := exec.Command(o.browser.ExecutablePath(), append([]string{"-profile", o.profile, "-no-remote"}, args...)...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting %s: %w", o.browser.ExecutablePath(), err)
+	}
+	exited := make(chan struct{})
+	s.mu.Lock()
+	s.cmd, s.childExited = cmd, exited
+	s.mu.Unlock()
+	s.logger.Printf("started %s pid=%d profile=%q socket=%s interface=%s dns=%s", o.browser.ExecutablePath(),
+		cmd.Process.Pid, o.profile, o.socket, o.egress.Interface(), o.egress.DNS())
+	go func() {
+		err := cmd.Wait()
+		s.logger.Printf("browser pid=%d exited (%v)", cmd.Process.Pid, exitDescription(err))
+		close(exited)
+	}()
+	return nil
+}
+
+// child returns the browser this session started last, and a channel that is
+// closed when it has exited.
+func (s *session) child() (*exec.Cmd, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cmd, s.childExited
+}
+
+// newWindow opens a new browser window, starting the browser first if it
+// isn't running.
+func (s *session) newWindow() (string, error) {
+	if !profileInUse(s.o.profile) {
+		if err := s.startBrowser(nil); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s wasn't running with profile %q; started it", s.o.browser.Name, s.o.profile), nil
+	}
+	o := *s.o
+	o.browserArgs = nil // the arguments it started with, e.g. a URL, are not for every window
+	return openInRunning(&o, handoffWait)
+}
+
+// profileInUse is profile.InUse, replaced in tests.
+var profileInUse = profile.InUse
 
 // handoffWait is how long a second launch waits for the browser it starts to
 // pass its arguments to the running browser and exit.
 const handoffWait = 10 * time.Second
 
 // openInRunning starts the browser with o's profile and arguments, which the
-// browser already running with that profile opens in a new window.
+// browser already running with that profile opens in a new window. If no
+// browser has the profile open, which happens while sigsocks stays up after
+// the browser quits, it starts one with -no-remote instead: without it the
+// browser could hand the window to some other running browser, outside the
+// proxy.
 func openInRunning(o *launchOpts, wait time.Duration) (string, error) {
 	prepared, err := profile.Prepared(o.profile, o.socket)
 	if err != nil {
@@ -292,12 +349,20 @@ func openInRunning(o *launchOpts, wait time.Duration) (string, error) {
 	if !prepared {
 		return "", fmt.Errorf("not opening a window: the profile's user.js doesn't end with the block for %s", o.socket)
 	}
-	cmd := exec.Command(o.browser.ExecutablePath(), append([]string{"-profile", o.profile}, o.browserArgs...)...)
+	args := []string{"-profile", o.profile}
+	running := profileInUse(o.profile)
+	if !running {
+		args = append(args, "-no-remote")
+	}
+	cmd := exec.Command(o.browser.ExecutablePath(), append(args, o.browserArgs...)...)
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("opening a window: %w", err)
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
+	if !running {
+		return fmt.Sprintf("%s wasn't running with profile %q; started it (pid %d)", o.browser.Name, o.profile, cmd.Process.Pid), nil
+	}
 	select {
 	case err := <-exited:
 		if err != nil {
@@ -314,17 +379,28 @@ func openInRunning(o *launchOpts, wait time.Duration) (string, error) {
 func (s *session) wait() int {
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	launch.Wait(sigCtx, s.childExited, s.watcher, s.o.linger, s.logger.Printf)
+	if s.resident {
+		<-sigCtx.Done()
+	} else {
+		_, exited := s.child()
+		launch.Wait(sigCtx, exited, s.watcher, s.o.linger, s.logger.Printf)
+	}
 
 	if sigCtx.Err() != nil {
-		s.logger.Printf("stop requested; asking the browser to quit")
-		s.cmd.Process.Signal(syscall.SIGTERM)
+		cmd, exited := s.child()
 		select {
-		case <-s.childExited:
-		case <-time.After(browserQuitTimeout):
-			s.logger.Printf("browser still running after %v; killing it", browserQuitTimeout)
-			s.cmd.Process.Kill()
-			<-s.childExited
+		case <-exited:
+			s.logger.Printf("stop requested")
+		default:
+			s.logger.Printf("stop requested; asking the browser to quit")
+			cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-exited:
+			case <-time.After(browserQuitTimeout):
+				s.logger.Printf("browser still running after %v; killing it", browserQuitTimeout)
+				cmd.Process.Kill()
+				<-exited
+			}
 		}
 	}
 

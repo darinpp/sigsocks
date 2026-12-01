@@ -72,7 +72,7 @@ browser, e.g. a URL.
 | `-profile` | `~/Library/Application Support/sigsocks/BROWSER-profile` |
 | `-socket` | `~/.local/state/sigsocks/NAME.sock`, named after the profile folder (`librewolf-profile` → `librewolf.sock`) |
 | `-log` | `~/Library/Logs/sigsocks.log`. `-` logs to stderr only |
-| `-menu` | on: while the browser runs, a menu bar item offers New Window, Show Log and Quit. `-menu=false` turns it off |
+| `-menu` | on: a menu bar item offers New Window, Show Log and Quit, and **sigsocks stays running after the browser quits**, so New Window (or the `app` icon) can start the browser again. Quit in the menu stops everything. `-menu=false` turns it off: no menu, and sigsocks stops with the browser |
 | `-linger` | `5s`: how long the proxy waits after the last browser process exits |
 
 In the background (the default), the terminal waits until the browser has started and

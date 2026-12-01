@@ -1,9 +1,12 @@
 package profile
 
 import (
+	"bufio"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -96,4 +99,44 @@ func TestSocketName(t *testing.T) {
 	} {
 		require.Equal(t, want, SocketName(in))
 	}
+}
+
+// TestHoldParentLock is the helper process of TestInUse: it locks the file
+// named by the environment, as a browser does, and keeps it until stdin closes.
+func TestHoldParentLock(t *testing.T) {
+	path := os.Getenv("SIGSOCKS_HOLD_LOCK")
+	if path == "" {
+		t.Skip("helper process")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	lk := syscall.Flock_t{Type: syscall.F_WRLCK}
+	require.NoError(t, syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk))
+	os.Stdout.WriteString("locked\n")
+	bufio.NewReader(os.Stdin).ReadString('\n')
+}
+
+func TestInUse(t *testing.T) {
+	dir := t.TempDir()
+	require.False(t, InUse(dir), "no lock file")
+
+	lock := filepath.Join(dir, ".parentlock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o644))
+	require.False(t, InUse(dir), "lock file nobody holds")
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHoldParentLock$")
+	cmd.Env = append(os.Environ(), "SIGSOCKS_HOLD_LOCK="+lock)
+	in, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	line, err := bufio.NewReader(out).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "locked\n", line)
+	require.True(t, InUse(dir), "lock held by another process")
+
+	in.Close()
+	require.NoError(t, cmd.Wait())
+	require.False(t, InUse(dir), "the kernel drops the lock when the holder exits")
 }

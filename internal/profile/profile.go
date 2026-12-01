@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -154,4 +155,22 @@ func SocketName(profileDir string) string {
 		name = "profile"
 	}
 	return name + ".sock"
+}
+
+// InUse reports whether a browser has the profile open. The browser keeps a
+// write lock on <profile>/.parentlock for as long as it runs, and the kernel
+// drops it when the browser exits, however it exits. A profile with no such
+// file is not in use.
+func InUse(dir string) bool {
+	f, err := os.Open(filepath.Join(dir, ".parentlock"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	// Ask whether a read lock would conflict, which only a write lock does.
+	lk := syscall.Flock_t{Type: syscall.F_RDLCK, Whence: 0}
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lk); err != nil {
+		return false
+	}
+	return lk.Type != syscall.F_UNLCK
 }

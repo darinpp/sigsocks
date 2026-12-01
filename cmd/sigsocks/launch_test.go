@@ -24,7 +24,16 @@ func fakeBrowser(t *testing.T, body string) *launchOpts {
 		socket:      filepath.Join(dir, "fake.sock"),
 	}
 	require.NoError(t, profile.Prepare(o.profile, o.socket))
+	setProfileInUse(t, true)
 	return o
+}
+
+// setProfileInUse makes the test's browser profile look open, or not.
+func setProfileInUse(t *testing.T, inUse bool) {
+	t.Helper()
+	was := profileInUse
+	profileInUse = func(string) bool { return inUse }
+	t.Cleanup(func() { profileInUse = was })
 }
 
 const recordArgs = `printf '%s\n' "$@" > "$(dirname "$0")/args"`
@@ -58,4 +67,18 @@ func TestOpenInRunningNeedsPreparedProfile(t *testing.T) {
 	// The browser never ran.
 	_, err = os.Stat(filepath.Join(o.browser.App, "args"))
 	require.True(t, os.IsNotExist(err))
+}
+
+func TestOpenInRunningStartsIsolatedBrowserWhenNoneRuns(t *testing.T) {
+	o := fakeBrowser(t, recordArgs)
+	setProfileInUse(t, false)
+	msg, err := openInRunning(o, 5*time.Second)
+	require.NoError(t, err)
+	require.Contains(t, msg, "wasn't running")
+	// Without -no-remote the browser could hand its window to another
+	// browser, which doesn't use the proxy.
+	require.Eventually(t, func() bool {
+		got, err := os.ReadFile(filepath.Join(o.browser.App, "args"))
+		return err == nil && string(got) == "-profile\n"+o.profile+"\n-no-remote\nhttps://example.com\n"
+	}, 5*time.Second, 10*time.Millisecond)
 }

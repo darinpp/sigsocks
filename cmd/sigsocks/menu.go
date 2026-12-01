@@ -1,7 +1,6 @@
 package main
 
 import (
-	"log"
 	"os"
 	"os/exec"
 	"syscall"
@@ -11,10 +10,11 @@ import (
 
 // newMenu puts sigsocks in the menu bar. It must be called from the main
 // goroutine.
-func newMenu(o *launchOpts, logger *log.Logger) (*menubar.Menu, error) {
+func newMenu(s *session) (*menubar.Menu, error) {
+	o, logger := s.o, s.logger
 	items := []menubar.Item{
-		{Title: "New Window", Action: func() {
-			msg, err := openInRunning(o, handoffWait)
+		{Title: "New " + o.browser.Name + " Window", Action: func() {
+			msg, err := s.newWindow()
 			if err != nil {
 				msg = err.Error()
 			}
@@ -30,9 +30,9 @@ func newMenu(o *launchOpts, logger *log.Logger) (*menubar.Menu, error) {
 	}
 	items = append(items,
 		menubar.Item{},
-		menubar.Item{Title: "Quit " + o.browser.Name, Action: func() {
-			// The same as Ctrl-C or kill: asks the browser to quit, then
-			// stops the proxy.
+		menubar.Item{Title: "Quit " + o.browser.Name + " and sigsocks", Action: func() {
+			// The same as Ctrl-C or kill: asks the browser to quit if it
+			// runs, then stops the proxy.
 			syscall.Kill(os.Getpid(), syscall.SIGTERM)
 		}},
 	)
