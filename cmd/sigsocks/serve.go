@@ -58,6 +58,7 @@ func runServe(home string, args []string) int {
 		return exitError
 	}
 	defer closeLog()
+	eg.LogSwitches(logger.Printf)
 
 	checker, err := peer.NewSecChecker(rules)
 	if err != nil {

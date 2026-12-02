@@ -23,7 +23,8 @@ type proxyFlags struct {
 
 func addProxyFlags(fs *flag.FlagSet) *proxyFlags {
 	p := &proxyFlags{}
-	fs.StringVar(&p.iface, "interface", "en0", "network `interface` all traffic and DNS queries go out of")
+	fs.StringVar(&p.iface, "interface", egress.Auto, "network `interface` all traffic and DNS queries go out of, or "+
+		egress.Auto+" for the one macOS uses for the internet, never a tunnel")
 	fs.StringVar(&p.dns, "dns", strings.Join(egress.DefaultDNS, ","),
 		"DNS `servers`, queried over the interface: comma-separated IPs (optionally ip:port), or "+
 			egress.NetworkDNS+" for the ones the interface's network provides")

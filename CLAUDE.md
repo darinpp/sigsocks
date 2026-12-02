@@ -6,6 +6,7 @@ Each of these breaks silently if removed.
 
 - `egress.Dial` appends a trailing dot to host names, so `/etc/resolv.conf` search domains (often a VPN's) are never tried.
 - `egress` looks the interface up on every dial, so an adapter that is plugged back in with a new index keeps working.
+- With `auto`, `egress` asks System Configuration for the interface on every dial and every DNS query, so a network switch takes effect on the next connection; `usable` rejects point-to-point and loopback interfaces, which is what keeps tunnels out.
 - Go's resolver picks and names servers from `/etc/resolv.conf`; `dialDNS` swaps in the configured ones and `fixDNSError` corrects the name in errors.
 - The `flock` on `<socket>.lock`, not the socket file, decides whether an instance is live: the kernel drops it when the process exits, even on a crash.
 - The socket's folder is made `0700` before the socket exists, so no one else can reach the socket before its `chmod 0600`. An existing folder's mode is never changed; one that isn't private is refused.

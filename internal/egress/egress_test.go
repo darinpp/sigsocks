@@ -141,31 +141,35 @@ func TestNetworkDNSFollowsTheNetwork(t *testing.T) {
 	require.EqualError(t, err, "lookup network.example. on dhcp via lo0: lo0 is not connected to a network")
 }
 
-// TestNetworkDNSOnThisMac reads the DNS servers en0's network provides, when
-// SIGSOCKS_NET=1.
+// TestNetworkDNSOnThisMac reads the DNS servers the primary interface's network
+// provides, when SIGSOCKS_NET=1.
 func TestNetworkDNSOnThisMac(t *testing.T) {
 	if os.Getenv("SIGSOCKS_NET") == "" {
 		t.Skip("set SIGSOCKS_NET=1 to run")
 	}
-	servers, err := networkDNS("en0")
+	name, err := primaryInterface()
 	require.NoError(t, err)
-	t.Logf("en0's network provides %v", servers)
+	servers, err := networkDNS(name)
+	require.NoError(t, err)
+	t.Logf("%s's network provides %v", name, servers)
 	// lo0 has no network service.
 	_, err = networkDNS("lo0")
 	require.Error(t, err)
 }
 
-// TestRealNetwork resolves and connects through en0 to the public internet,
-// when SIGSOCKS_NET=1.
+// TestRealNetwork resolves and connects through the primary interface to the
+// public internet, when SIGSOCKS_NET=1.
 func TestRealNetwork(t *testing.T) {
 	if os.Getenv("SIGSOCKS_NET") == "" {
 		t.Skip("set SIGSOCKS_NET=1 to run")
 	}
-	e, err := New("en0", nil)
+	e, err := New(Auto, nil)
 	require.NoError(t, err)
-	en0, err := net.InterfaceByName("en0")
+	name, err := primaryInterface()
 	require.NoError(t, err)
-	addrs, err := en0.Addrs()
+	ifi, err := net.InterfaceByName(name)
+	require.NoError(t, err)
+	addrs, err := ifi.Addrs()
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -177,14 +181,14 @@ func TestRealNetwork(t *testing.T) {
 	c, err := e.Dial(ctx, "example.com:443")
 	require.NoError(t, err)
 	defer c.Close()
-	t.Logf("connected %v -> %v; en0 has %v", c.LocalAddr(), c.RemoteAddr(), addrs)
-	var en0IPs []string
+	t.Logf("connected %v -> %v; %s has %v", c.LocalAddr(), c.RemoteAddr(), name, addrs)
+	var ifIPs []string
 	for _, a := range addrs {
 		if n, ok := a.(*net.IPNet); ok {
-			en0IPs = append(en0IPs, n.IP.String())
+			ifIPs = append(ifIPs, n.IP.String())
 		}
 	}
-	require.Contains(t, en0IPs, c.LocalAddr().(*net.TCPAddr).IP.String())
+	require.Contains(t, ifIPs, c.LocalAddr().(*net.TCPAddr).IP.String())
 }
 
 // fakeDNS answers A queries for any name with ip and returns its address and a

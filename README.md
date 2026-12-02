@@ -1,8 +1,9 @@
 # sigsocks
 
 A small macOS SOCKS5 proxy that lets **one code-signed browser**, and no other program,
-send its traffic out a chosen network interface (default `en0`), bypassing whatever routes
-VPN or tunnel (`utun`) interfaces would normally take. It works with any Gecko-based
+send its traffic out the network interface macOS uses for the internet (Wi-Fi, Ethernet,
+iPhone USB), or a chosen one, bypassing whatever routes VPN or tunnel (`utun`) interfaces
+would normally take. It works with any Gecko-based
 browser that can use a SOCKS proxy over a Unix socket: Firefox and LibreWolf have presets,
 and others can be added with their code requirement.
 It runs as the logged-in user, with no root, no system extension and no installed service,
@@ -34,7 +35,7 @@ sigsocks launch librewolf
    ├─ starts LibreWolf with -profile <dir> -no-remote
    └─ stops when LibreWolf quits
 
-LibreWolf profile ──Unix socket (0600)──▶ proxy ──IP_BOUND_IF──▶ en0 ──▶ internet
+LibreWolf profile ──Unix socket (0600)──▶ proxy ──IP_BOUND_IF──▶ en0, en12… ──▶ internet
                                             ▲
 Any other program ──── refused: code-signature check fails
 ```
@@ -49,8 +50,13 @@ Any other program ──── refused: code-signature check fails
 3. **SOCKS5, no-auth, CONNECT only**, with IPv4, IPv6 and domain-name addresses and the
    standard reply codes. No UDP.
 4. **Egress bound to the interface** with `IP_BOUND_IF` / `IPV6_BOUND_IF`, IPv4 and IPv6
-   (Happy Eyeballs). It never falls back to another interface: if the interface is down,
-   the browser gets a SOCKS failure ("network unreachable") and a proxy error page.
+   (Happy Eyeballs). By default (`-interface auto`) the interface is chosen again for every
+   connection: the primary interface macOS reports (`State:/Network/Global/IPv4`, then
+   `IPv6`), or, if that is a tunnel, the first connected service in the network service
+   order. Point-to-point interfaces (`utun`, `ipsec`, `ppp`) and loopback are never used,
+   and neither is an interface without a routable address. It never falls back to a
+   tunnel: if no interface qualifies, or a named interface is down, the browser gets a
+   SOCKS failure ("network unreachable") and a proxy error page.
 5. **DNS inside the proxy**, sent over the same bound interface to the configured
    resolvers (default `1.1.1.1`, `1.0.0.1`), or with `-dns dhcp` to the ones the
    interface's network provides. `/etc/resolv.conf` servers and search domains (often a
@@ -67,7 +73,7 @@ browser, e.g. a URL.
 | --- | --- |
 | `-f`, `-foreground` | off: sigsocks goes to the background once the browser has started. With `-f` it stays in the terminal, logs there too, and Ctrl-C quits the browser and stops |
 | `-v`, `-verbose` | off. See [Logging](#logging) |
-| `-interface` | `en0` |
+| `-interface` | `auto`: the interface macOS uses for the internet, never a tunnel, chosen again for every connection, so switching from Wi-Fi to an iPhone over USB needs no restart. Or an interface name such as `en0`, used even when it is down |
 | `-dns` | `1.1.1.1,1.0.0.1`: comma-separated IPs, optionally `ip:port`. `dhcp` uses the DNS servers the interface's network provides (DHCP, or IPv6 router advertisements), looked up again for every query, so moving to another Wi-Fi network switches to its servers |
 | `-profile` | `~/Library/Application Support/sigsocks/BROWSER-profile` |
 | `-socket` | `~/.local/state/sigsocks/NAME.sock`, named after the profile folder (`librewolf-profile` → `librewolf.sock`) |
@@ -116,6 +122,7 @@ mode they are tagged with the browser.
 | start, stop, browser exit | every accepted connection |
 | every refused connection, with PID, path, Team ID and reason | one line per finished connection: destination, the address actually used, local address, bytes each way, duration |
 | the first accepted connection of each browser process | |
+| with `-interface auto`, the interface it starts using and every switch | |
 | every failed request, with the SOCKS reply and why | |
 
 ```
@@ -197,7 +204,7 @@ they don't know.
 
 ## Security model
 
-sigsocks controls who can **use the proxy**, not who can use `en0`.
+sigsocks controls who can **use the proxy**, not who can use the interface.
 
 | Threat | Covered? |
 | --- | --- |
@@ -205,7 +212,7 @@ sigsocks controls who can **use the proxy**, not who can use `en0`.
 | Other macOS users | Yes: socket folder `0700`, socket `0600` |
 | Other programs running as the same user | Yes: code-signature check |
 | A program renamed to look like the browser | Yes: the check uses the signature, not the name or path |
-| A program binding to `en0` itself | No: any user process can do this without root |
+| A program binding to the interface itself | No: any user process can do this without root |
 | Code injected into the browser | Partly: hardened runtime, but `disable-library-validation` is set |
 | An open connection passed to another process | No |
 | Extensions inside the browser profile | No: keep the profile's extensions minimal |
@@ -231,6 +238,7 @@ Get IT or security sign-off before using it on a managed machine.
 | Quitting stops the proxy and removes the socket within 2 s, also on crash or launcher kill | Passed with `-linger 1s`; about 5 s with the default |
 | Launching again leaves the first session's proxy running | Passed |
 | Interface down: proxy error, nothing goes out another interface | Passed (simulated with the down interface `gif0`) |
+| `-interface auto` follows the primary interface and skips tunnels | Passed: with Wi-Fi off, Firefox loaded pages over iPhone USB (`en12`) while Zscaler and Tailscale tunnels were up |
 | A browser update installed while it runs | Not run yet |
 | Unit tests: SOCKS5 parsing and replies, requirement matching, `IP_BOUND_IF` control | Passed |
 
@@ -244,7 +252,7 @@ Get IT or security sign-off before using it on a managed machine.
 | `internal/cf` | CoreFoundation helpers and framework loading, via purego (no cgo) |
 | `internal/menubar` | The menu bar item (AppKit through purego); must run on the main thread |
 | `internal/socks5` | SOCKS5 handshake, CONNECT, reply codes, relaying with half-close |
-| `internal/egress` | Interface-bound dialer and DNS resolver |
+| `internal/egress` | Interface-bound dialer and DNS resolver; `auto` reads the primary interface and service order from System Configuration |
 | `internal/browser` | Browser presets (identifier, app path, executable, code requirement) |
 | `internal/profile` | The managed `user.js` block and per-profile socket names |
 | `internal/procwatch` | kqueue process-exit watcher, for any process of the same user |
@@ -259,7 +267,7 @@ Requires macOS and Go 1.25+. There is no cgo: the system frameworks are called t
 ```sh
 go test ./...                                   # unit tests + checks against real processes
 SIGSOCKS_BROWSER=firefox go test -run RealBrowser -v ./internal/peer
-SIGSOCKS_NET=1 go test -run 'RealNetwork|NetworkDNS' -v ./internal/egress   # DNS and a connection over en0
+SIGSOCKS_NET=1 go test -run 'RealNetwork|NetworkDNS|Primary' -v ./internal/egress   # DNS and a connection over the primary interface
 ```
 
 `SIGSOCKS_BROWSER` takes a preset name or an app path. The `RealBrowser` test starts the

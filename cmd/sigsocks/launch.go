@@ -239,6 +239,7 @@ type session struct {
 // and the browser.
 func startSession(o *launchOpts, logger *log.Logger) (*session, error) {
 	s := &session{o: o, logger: logger}
+	o.egress.LogSwitches(logger.Printf)
 	var err error
 	if s.checker, err = peer.NewSecChecker([]peer.Rule{{Name: o.browser.Name, Requirement: o.browser.Requirement}}); err != nil {
 		return nil, err
